@@ -96,6 +96,7 @@ const KeywordActionsSection = () => {
   const [clearKasaPassword, setClearKasaPassword] = useState(false);
   const [emailConfigured, setEmailConfigured] = useState(false);
   const [portalConnected, setPortalConnected] = useState(false);
+  const [emailAddon, setEmailAddon] = useState(null);
   const [testRecipient, setTestRecipient] = useState('');
   const [deliveries, setDeliveries] = useState([]);
   const [draft, setDraft] = useState(DEFAULT_ACTION);
@@ -113,7 +114,9 @@ const KeywordActionsSection = () => {
       api.get('/boondock-cloud/status').catch(() => ({ data: { connected: false } })),
     ]);
     setActions(results[0].data.actions); setEmailConfigured(results[1].data.configured); setDeliveries(results[2].data); setKasaSettings(results[3].data);
-    setPortalConnected(Boolean(results[4].data.connected)); setLoaded(true);
+    setPortalConnected(Boolean(results[4].data.connected));
+    setEmailAddon(typeof results[4].data.email_addon === 'boolean' ? results[4].data.email_addon : null);
+    setLoaded(true);
   }, []);
   useEffect(() => { load().catch((requestError) => setError(errorText(requestError))); }, [load]);
   const change = (key, value) => { setKasaDiagnostic(null); setDraft((current) => ({ ...current, [key]: value })); setPreview(null); };
@@ -213,6 +216,20 @@ const KeywordActionsSection = () => {
     finally { setBusy(false); }
   };
 
+  const actionChoice = draft.kind === 'email' ? (draft.delivery === 'portal' ? 'portal' : 'smtp') : draft.kind;
+  const chooseAction = (value) => {
+    setKasaDiagnostic(null);
+    setPreview(null);
+    setDraft((current) => (
+      value === 'popup' || value === 'kasa'
+        ? { ...current, kind: value }
+        : { ...current, kind: 'email', delivery: value }
+    ));
+  };
+  const portalUnpaid = actionChoice === 'portal' && portalConnected && emailAddon === false;
+  const portalOffline = actionChoice === 'portal' && !portalConnected;
+  const smtpOffline = actionChoice === 'smtp' && !emailConfigured;
+
   return (
     <section className="stack stackLarge">
       <SettingsSectionHeader icon={Zap} title="Keyword actions" description="Set up reusable actions, then select them on the Keywords screen." />
@@ -233,8 +250,7 @@ const KeywordActionsSection = () => {
         <h3 className={cardStyles.title}>{editing ? 'Edit action' : 'Add action'}</h3>
         <div className="gridTwo">
           <Field label="Action name"><input className={formStyles.input} required maxLength="100" value={draft.name} onChange={(event) => change('name', event.target.value)} /></Field>
-          {draft.kind === 'email' && !emailConfigured && !portalConnected ? <p role="status">Set up email routing or connect to the portal to edit this email action.</p> :
-            <Field label="Action type"><select className={formStyles.select} disabled={busy} value={draft.kind} onChange={(event) => change('kind', event.target.value)}><option value="popup">Popup</option><option value="kasa">Kasa device</option>{(emailConfigured || portalConnected) && <option value="email">Email</option>}</select></Field>}
+          <Field label="Action type"><select className={formStyles.select} disabled={busy} value={actionChoice} onChange={(event) => chooseAction(event.target.value)}><option value="popup">Pop-up</option><option value="kasa">Kasa</option><option value="smtp">My email server (SMTP){emailConfigured ? '' : ' — not set up'}</option><option value="portal">Email via portal{portalConnected ? '' : ' — not connected'}</option></select></Field>
         </div>
         {draft.kind === 'popup' ? <label className="row"><input type="checkbox" checked={draft.autoplay} onChange={(event) => change('autoplay', event.target.checked)} />Play recording audio automatically</label> : draft.kind === 'kasa' ? <>
           <p className={cardStyles.description}>Discover Kasa devices on the API host’s local network, or enter an IP address manually. Select an outlet or device to control. Discovery, reading, and saving do not change device states.</p>
@@ -259,15 +275,13 @@ const KeywordActionsSection = () => {
           <Field label="Device command"><select className={formStyles.select} disabled={busy} value={draft.command} onChange={(event) => change('command', event.target.value)}><option value="turn_on">Turn on</option><option value="turn_off">Turn off</option></select></Field>
           <p className={cardStyles.description}>Test action immediately {draft.command === 'turn_on' ? 'turns on' : 'turns off'} the selected outlet.</p>
           <Button disabled={busy || !draft.outlet_id || !draft.device_host.trim()} onClick={() => kasaRequest(true)}>Test action</Button>
+        </> : draft.delivery === 'portal' ? <>
+          <p className={cardStyles.description}>The portal emails the alert using the API key from Edge Connect. Recipients confirm before they get alerts, and each alert has an unsubscribe link. Up to {MAX_PORTAL_RECIPIENTS} recipients.</p>
+          {portalOffline ? <p role="status">Connect this Edge to the portal before using email via portal.</p> : null}
+          {portalUnpaid ? <p role="alert">Portal email needs the email add-on. Buy it in the Boondock portal, or use your own email server (SMTP).</p> : null}
+          <Field label="To recipients"><input className={formStyles.input} required value={draft.to} onChange={(event) => change('to', event.target.value)} /></Field>
         </> : <>
-          <Field label="Email delivery"><select className={formStyles.select} disabled={busy} value={draft.delivery} onChange={(event) => change('delivery', event.target.value)}>
-            <option value="smtp" disabled={!emailConfigured}>My email server (SMTP){emailConfigured ? '' : ' — not set up'}</option>
-            <option value="portal" disabled={!portalConnected}>Boondock portal (uses Edge Connect){portalConnected ? '' : ' — not connected'}</option>
-          </select></Field>
-          {draft.delivery === 'portal' ? <>
-            <p className={cardStyles.description}>The portal emails the alert using your connected key, with its own sender and template. No email server is needed on this Edge. Up to {MAX_PORTAL_RECIPIENTS} recipients.</p>
-            <Field label="To recipients"><input className={formStyles.input} required value={draft.to} onChange={(event) => change('to', event.target.value)} /></Field>
-          </> : <>
+          {smtpOffline ? <p role="status">Set up email routing before using your own email server, or choose email via portal.</p> : null}
           <p className={cardStyles.description}>Enter recipient addresses separated by commas. Sender and recipients apply to this action only.</p>
           <div className="gridTwo">
             <Field label="From email"><input className={formStyles.input} type="email" required value={draft.from_email} onChange={(event) => change('from_email', event.target.value)} /></Field>
@@ -288,8 +302,7 @@ const KeywordActionsSection = () => {
           <Button disabled={busy || !emailConfigured || !draft.from_email || !testRecipient.trim()} onClick={sendTest}>Send test email</Button>
           {preview && <div className="stack" aria-label="Email template preview"><strong>{preview.subject}</strong>{preview.body_format === 'html' ? <iframe title="Email template preview" sandbox="" srcDoc={preview.body} style={{ width: '100%', minHeight: '200px', background: 'white' }} /> : <pre style={{ whiteSpace: 'pre-wrap' }}>{preview.body}</pre>}</div>}
           </>}
-        </>}
-        <div className="rowWrap"><Button type="submit" variant="primary" disabled={busy || (draft.kind === 'email' && (draft.delivery === 'portal' ? !portalConnected : !emailConfigured))}>Save action</Button>{editing && <Button onClick={reset} disabled={busy}>Cancel edit</Button>}</div>
+        <div className="rowWrap"><Button type="submit" variant="primary" disabled={busy || portalUnpaid || portalOffline || smtpOffline}>Save action</Button>{editing && <Button onClick={reset} disabled={busy}>Cancel edit</Button>}</div>
       </form>}
       <div className={`${cardStyles.card} stack`}>
         <h3 className={cardStyles.title}>Configured actions</h3>
