@@ -80,9 +80,12 @@ jobs. The API patch does not automate these tasks.
 
 The release workflow generates `dashboard/build-info.json`. After a successful
 dashboard installation, the installer copies that information unchanged into
-the `dashboard` entry of `BOONDOCK_DATA_ROOT/manifest.json`. It creates the manifest
+the `dashboard` entry of `INSTALL_ROOT/manifest.json`. It creates the manifest
 when absent and updates it atomically, preserving the API entry and unrelated
 top-level properties. The installer does not generate build information.
+When upgrading from the old manifest location, install the matching API release
+with this installer. The existing data-root manifest is copied to the install
+root if absent there; the original is retained as a migration backup.
 
 ### Dashboard release archives
 

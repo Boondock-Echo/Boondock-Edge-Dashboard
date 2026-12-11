@@ -132,7 +132,7 @@ PACKAGE_PY
 )
 
 update_dashboard_manifest() {
-    python3 - "$DASHBOARD_DIR/build-info.json" "$BOONDOCK_DATA_ROOT/manifest.json" "$INSTALL_USER" <<'MANIFEST_PY'
+    python3 - "$DASHBOARD_DIR/build-info.json" "$INSTALL_ROOT/manifest.json" "$INSTALL_USER" <<'MANIFEST_PY'
 import json, os, pwd, sys, tempfile
 from pathlib import Path
 
@@ -231,7 +231,7 @@ SETUP_PY
         unset ADMIN_PASSWORD WIFI_PASSWORD
     fi
     if _is_truthy "$INSTALL_DASHBOARD"; then update_dashboard_manifest; fi
-    echo "Installed metadata: $BOONDOCK_DATA_ROOT/manifest.json"
+    echo "Installed metadata: $INSTALL_ROOT/manifest.json"
 }
 
 configure_api_service() {
@@ -324,11 +324,11 @@ main() {
         [ ! -e "$BOONDOCK_DATA_ROOT/$item" ] || chown -R "$INSTALL_USER:$INSTALL_GROUP" "$BOONDOCK_DATA_ROOT/$item"
     done
     # Keep the existing lock inode; the API must be able to open it for writing.
-    touch "$BOONDOCK_DATA_ROOT/.manifest.lock"
-    chown "$INSTALL_USER:$INSTALL_GROUP" "$BOONDOCK_DATA_ROOT/.manifest.lock"
-    chmod 600 "$BOONDOCK_DATA_ROOT/.manifest.lock"
-    if [ -e "$BOONDOCK_DATA_ROOT/manifest.json" ]; then
-        chown "$INSTALL_USER:$INSTALL_GROUP" "$BOONDOCK_DATA_ROOT/manifest.json"
+    touch "$INSTALL_ROOT/.manifest.lock"
+    chown "$INSTALL_USER:$INSTALL_GROUP" "$INSTALL_ROOT/.manifest.lock"
+    chmod 600 "$INSTALL_ROOT/.manifest.lock"
+    if [ -e "$INSTALL_ROOT/manifest.json" ]; then
+        chown "$INSTALL_USER:$INSTALL_GROUP" "$INSTALL_ROOT/manifest.json"
     fi
     initialize_components
     finish_services
