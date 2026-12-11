@@ -12,6 +12,8 @@ import { Cpu, RefreshCw, Usb, AlertCircle, Edit3, Save as SaveIcon, Power, Uploa
 const emptyFirmwareUpload = { open: false, name: '', version: '', deviceType: '', files: {}, uploading: false, error: null };
 const emptyFirmwareEdit = { open: false, firmware: null, name: '', version: '', deviceType: '', description: '', saving: false, error: null };
 const firmwareFiles = ['bootloader.bin', 'partitions.bin', 'firmware.bin'];
+const recorderNameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const normalizeMac = (mac) => String(mac || '').trim().replace(/[:-]/g, '').toUpperCase();
 
 function FirmwareDeviceType({ name, value, onChange, disabled }) {
   const selected = value.trim().toLowerCase();
@@ -64,14 +66,16 @@ function getReportedFirmware(serialPort, status) {
 }
 
 const RecorderDevices = ({ enabled }) => {
-  const [devices, setDevices] = useState([]);
+  const [inventory, setDevices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [notification, setNotification] = useState(null);
   const [deviceBusy, setDeviceBusy] = useState({});
   const [configByPort, setConfigByPort] = useState({});
-  const [allSerialPorts, setAllSerialPorts] = useState([]);
+  const [allSerialPorts, setAllSerialPorts] = useState(null);
+  const devices = useMemo(() => allSerialPorts === null ? inventory
+    : inventory.filter(({ port }) => allSerialPorts.some((serial) => serial.port === port)), [inventory, allSerialPorts]);
   const [firmwares, setFirmwares] = useState([]);
   const [checkingFirmware, setCheckingFirmware] = useState(false);
   const [firmwareCheckResult, setFirmwareCheckResult] = useState(null);
@@ -184,7 +188,10 @@ const RecorderDevices = ({ enabled }) => {
   const fetchAllSerialPorts = useCallback(async () => {
     try {
       const response = await api.get(`/recorders/serial-ports`);
-      setAllSerialPorts(response.data?.ports || []);
+      const ports = response.data?.ports;
+      if (Array.isArray(ports)) {
+        setAllSerialPorts((previous) => JSON.stringify(previous) === JSON.stringify(ports) ? previous : ports);
+      }
     } catch (err) {
       console.error('Failed to fetch serial ports:', err);
     }
@@ -321,11 +328,18 @@ const RecorderDevices = ({ enabled }) => {
       return;
     }
     try {
-      const response = await api.get(`/recorders/monitor/messages`, {
-        params: { limit: 100 }
-      });
-      const messages = response.data?.messages || [];
-      setMonitorMessages(messages);
+      const ports = devices.map(({ port }) => port).filter(Boolean);
+      const requestedPorts = ports.length ? ports : [undefined];
+      const responses = await Promise.allSettled(requestedPorts.map((port) =>
+        api.get('/recorders/monitor/messages', { params: { port, limit: 100 } })
+      ));
+      if (responses.every(({ status }) => status === 'rejected')) return;
+      const messages = responses.flatMap((response) =>
+        response.status === 'fulfilled' ? (response.value.data?.messages || []) : []
+      );
+      const failedPorts = new Set(requestedPorts.filter((_, index) => responses[index].status === 'rejected'));
+      setMonitorMessages((previous) => [...previous.filter(({ port }) => failedPorts.has(port)), ...messages]
+        .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || '')));
       
       // Parse JSON messages to extract device status (handles new message types: short, performance, config)
       const statusByPort = {};
@@ -504,7 +518,7 @@ const RecorderDevices = ({ enabled }) => {
       // Silently fail - monitoring might not be active
       console.debug('Failed to fetch monitor messages:', err);
     }
-  }, [enabled]);
+  }, [enabled, devices]);
 
   const fetchMonitorStatus = useCallback(async () => {
     if (!enabled) {
@@ -514,27 +528,24 @@ const RecorderDevices = ({ enabled }) => {
       const response = await api.get(`/recorders/monitor/status`);
       const statusList = response.data?.devices || [];
       const monitored = statusList
-        .filter(d => d.monitor_flag && d.monitoring_active)
+        .filter(d => d.monitor_flag && d.monitoring_active
+          && (allSerialPorts === null || allSerialPorts.some(({ port }) => port === d.port)))
         .map(d => d.port);
       setMonitoredPorts(monitored);
-      
-      // Initialize selected ports to all monitored ports if not set
-      if (selectedPorts.length === 0 && monitored.length > 0) {
-        setSelectedPorts(monitored);
-      }
     } catch (err) {
       console.debug('Failed to fetch monitor status:', err);
     }
-  }, [enabled, selectedPorts.length]);
+  }, [enabled, allSerialPorts]);
 
-  // Default selected ports to all devices so Send is available even if monitor/status hasn't returned active ports yet
+  // Keep the serial command targets in sync with the attached recorders.
   useEffect(() => {
-    if (enabled && devices.length > 0 && selectedPorts.length === 0) {
-      const ports = devices.map((d) => d.port).filter(Boolean);
-      if (ports.length > 0) {
-        setSelectedPorts(ports);
-      }
-    }
+    if (!enabled) return;
+    const ports = devices.map((d) => d.port).filter(Boolean);
+    setSelectedPorts((previous) => {
+      const attached = previous.filter((port) => ports.includes(port));
+      if (previous.length === attached.length && attached.length) return previous;
+      return attached.length ? attached : ports;
+    });
   }, [enabled, devices, selectedPorts.length]);
 
   const handleSendCommand = useCallback(async () => {
@@ -775,6 +786,7 @@ const RecorderDevices = ({ enabled }) => {
 
     // Poll every 2 seconds so Recordings/Uploaded/Refreshed keep updating on the page
     messagesPollTimerRef.current = setInterval(() => {
+      fetchAllSerialPorts();
       fetchMonitorMessages();
       fetchMonitorStatus();
       devices.forEach((device) => {
@@ -788,7 +800,7 @@ const RecorderDevices = ({ enabled }) => {
         messagesPollTimerRef.current = null;
       }
     };
-  }, [enabled, fetchMonitorMessages, fetchMonitorStatus, fetchSerialData, devices]);
+  }, [enabled, fetchAllSerialPorts, fetchMonitorMessages, fetchMonitorStatus, fetchSerialData, devices]);
 
 
   const handleRefresh = async () => {
@@ -1119,6 +1131,23 @@ const RecorderDevices = ({ enabled }) => {
     followSerialLogRef.current = distanceFromBottom < 30;
   };
 
+  const recorderIdentity = new Map(Array.from(new Set([...devices.map(({ port }) => port), ...monitoredPorts]), (port) => {
+    const telemetry = serialData[port];
+    const status = deviceStatus[port];
+    const macAddress = telemetry?.short?.data?.mc || telemetry?.config?.data?.mc
+      || getSystemHealthBlock(telemetry)?.mc || status?.mac || status?.config?.mac;
+    const mac = normalizeMac(macAddress);
+    const channel = mac && channels.find((item) =>
+      normalizeMac(item.mac) === mac || normalizeMac(item.mac_address) === mac);
+    return [port, { macAddress, channelName: channel?.name?.trim() || '' }];
+  }));
+  const comparePorts = (first, second) => {
+    const firstName = recorderIdentity.get(first).channelName;
+    const secondName = recorderIdentity.get(second).channelName;
+    if (Boolean(firstName) !== Boolean(secondName)) return firstName ? -1 : 1;
+    return recorderNameOrder.compare(firstName, secondName) || recorderNameOrder.compare(first, second);
+  };
+
   return (
     <div className={`${cardStyles.card} ${cardStyles.compact}`}>
       <div className="rowBetween">
@@ -1261,8 +1290,8 @@ const RecorderDevices = ({ enabled }) => {
                   Filter Ports (select ports to display messages):
                 </label>
                 <div className="rowWrap">
-                  {monitoredPorts.map((port) => (
-                    <label key={port} className={formStyles.checkbox}>
+                  {[...monitoredPorts].sort(comparePorts).map((port) => (
+                    <label key={port} title={port} className={formStyles.checkbox}>
                       <input
                         type="checkbox"
                         checked={selectedPorts.includes(port)}
@@ -1276,7 +1305,7 @@ const RecorderDevices = ({ enabled }) => {
                         
                       />
                       <span className="mutedText smallText">
-                        {port}
+                        {recorderIdentity.get(port).channelName || port}
                       </span>
                     </label>
                   ))}
@@ -1298,7 +1327,6 @@ const RecorderDevices = ({ enabled }) => {
                 selectedPorts.length === 0 ||
                 selectedPorts.includes(msg.port)
               )
-              .slice(-100)
               .map((msg, idx) => (
                 <div
                   key={`${msg.port}-${msg.timestamp}-${idx}`}
@@ -1338,12 +1366,12 @@ const RecorderDevices = ({ enabled }) => {
         <div className="gridTwo">
           {devices.length === 0 ? (
             <div className={cardStyles.card}>
-              No devices in inventory. Connect a device and refresh.
+              No USB recorders connected. Connect a device and refresh.
             </div>
           ) : (
-            devices.map((device) => {
+            [...devices].sort((a, b) => comparePorts(a.port, b.port)).map((device) => {
               // Find corresponding serial port info if available
-              const port = allSerialPorts.find(p => p.port === device.port) || device;
+              const port = allSerialPorts?.find(p => p.port === device.port) || device;
               const isEsp32 = true; // All devices in inventory are ESP32 devices
               const busyStatus = deviceBusy[device.port];
               const disableActions = !enabled || Boolean(busyStatus);
@@ -1365,8 +1393,7 @@ const RecorderDevices = ({ enabled }) => {
               const maxDb = audioData.maxDb || 0;
               const currentDb = audioData.currentDb || -80;
               
-              // Find channel by MAC address
-              const macAddress = short?.mc || telemetry?.config?.data?.mc || system?.mc || status.mac || status.config?.mac;
+              const { macAddress, channelName } = recorderIdentity.get(device.port);
               const ipAddress = short?.ip ?? system?.ip ?? status.ip;
               const wifiStatus = short?.wi ?? system?.wi ?? status.wifi;
               const rssi = short?.ri ?? system?.ri ?? status.rssi;
@@ -1400,10 +1427,6 @@ const RecorderDevices = ({ enabled }) => {
                 : status.audio?.currentDynamic;
               
               const dynamicRangeRating = getDynamicRangeRating(averageDynamicRange);
-              const matchedChannel = macAddress ? channels.find(ch => 
-                (ch.mac && ch.mac.toUpperCase() === macAddress.toUpperCase()) ||
-                (ch.mac_address && ch.mac_address.toUpperCase() === macAddress.toUpperCase())
-              ) : null;
               
               // Calculate time since last update
               const lastUpdate = Math.max(0, ...[telemetry?.short, telemetry?.health, telemetry?.config]
@@ -1444,7 +1467,7 @@ const RecorderDevices = ({ enabled }) => {
                       <Usb className="iconSmall" />
                     </div>
                     <div>
-                      <h3 className={cardStyles.title}>{device.port}</h3>
+                      <h3 className={cardStyles.title}>{channelName || device.port}</h3>
                     </div>
                   </div>
                   
@@ -1586,7 +1609,7 @@ const RecorderDevices = ({ enabled }) => {
                 })()}
 
                 {/* Device Identity - Compact */}
-                {(reportedFirmware || macAddress || ipAddress || wifiStatus !== undefined || matchedChannel || lastUpdate || rebootCounts[device.port] !== undefined) && (
+                {(reportedFirmware || macAddress || ipAddress || wifiStatus !== undefined || channelName || lastUpdate || rebootCounts[device.port] !== undefined) && (
                   <div className={cardStyles.card}>
                     <div className="gridTwo">
                       {reportedFirmware && (
@@ -1625,11 +1648,11 @@ const RecorderDevices = ({ enabled }) => {
                           )}
                         </div>
                       )}
-                      {matchedChannel && (
+                      {channelName && (
                         <div className="row">
-                          <span>📻</span>
-                          <span>Channel:</span>
-                          <span className="pill pillSuccess">{matchedChannel.name}</span>
+                          <Usb className="iconSmall" />
+                          <span>Device:</span>
+                          <span className="pill pillAccent">{device.port}</span>
                         </div>
                       )}
                       {rebootCounts[device.port] !== undefined && (
