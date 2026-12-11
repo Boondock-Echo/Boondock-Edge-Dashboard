@@ -9,6 +9,32 @@ import modalStyles from '../ui/Modal.module.css';
 import { Cpu, RefreshCw, Usb, AlertCircle, Edit3, Save as SaveIcon, Power, Upload, Trash2, Zap, Package, Mic,
   UploadCloud, ChevronDown, ChevronUp, Info } from 'lucide-react';
 
+const emptyFirmwareUpload = { open: false, name: '', version: '', deviceType: '', files: {}, uploading: false, error: null };
+const emptyFirmwareEdit = { open: false, firmware: null, name: '', version: '', deviceType: '', description: '', saving: false, error: null };
+const firmwareFiles = ['bootloader.bin', 'partitions.bin', 'firmware.bin'];
+
+function FirmwareDeviceType({ name, value, onChange }) {
+  const selected = value.trim().toLowerCase();
+  const labelId = `${name}-label`;
+
+  return (
+    <div className={formStyles.field} role="group" aria-labelledby={labelId}>
+      <span id={labelId} className={formStyles.label}>Device Type</span>
+      <div className="rowWrap">
+        {['Echo', 'Tango'].map((label) => {
+          const type = label.toLowerCase();
+          return (
+            <label key={type} className={formStyles.checkbox}>
+              <input type="radio" name={name} value={type} checked={selected === type} onChange={() => onChange(type)} />
+              {label}
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /** Recording health payload (DEVICE_SERIAL.md): rc = recording count, uc = uploaded count this session */
 function getRecordingHealthBlock(serialPort) {
   const h = serialPort?.health;
@@ -42,10 +68,12 @@ const RecorderDevices = ({ enabled }) => {
   const [configByPort, setConfigByPort] = useState({});
   const [allSerialPorts, setAllSerialPorts] = useState([]);
   const [firmwares, setFirmwares] = useState([]);
-  const [firmwareUploadModal, setFirmwareUploadModal] = useState({ open: false, name: '', files: {}, uploading: false, error: null });
+  const [checkingFirmware, setCheckingFirmware] = useState(false);
+  const [firmwareCheckResult, setFirmwareCheckResult] = useState(null);
+  const [firmwareUploadModal, setFirmwareUploadModal] = useState(emptyFirmwareUpload);
   const [flashModal, setFlashModal] = useState({ open: false, port: null, firmwareId: '', flashing: false, error: null });
   const [flashProgress, setFlashProgress] = useState({ status: 'not_started', progress: 0, message: '', output: '' });
-  const [firmwareEditModal, setFirmwareEditModal] = useState({ open: false, firmware: null, name: '', description: '', saving: false, error: null });
+  const [firmwareEditModal, setFirmwareEditModal] = useState(emptyFirmwareEdit);
   const [monitorMessages, setMonitorMessages] = useState([]);
   const [messagesPolling, setMessagesPolling] = useState(false);
   const [selectedPorts, setSelectedPorts] = useState([]); // Ports to filter messages
@@ -797,14 +825,36 @@ const RecorderDevices = ({ enabled }) => {
     }));
   };
 
+  const handleCheckFirmware = async () => {
+    setCheckingFirmware(true);
+    setFirmwareCheckResult(null);
+
+    try {
+      const { data } = await api.post('/recorders/firmware/check', undefined, { timeout: 0 });
+      setFirmwares(data.firmwares);
+      const count = data.updated_count;
+      setFirmwareCheckResult({
+        type: 'success',
+        text: count ? `Added ${count} firmware ${count === 1 ? 'build' : 'builds'} from GitHub.`
+          : 'No new firmware builds found on GitHub.',
+      });
+    } catch (err) {
+      setFirmwareCheckResult({
+        type: 'error',
+        text: err.response?.data?.message || 'Could not check GitHub for firmware.',
+      });
+    } finally {
+      setCheckingFirmware(false);
+    }
+  };
+
   const handleUploadFirmware = async () => {
     if (!firmwareUploadModal.name.trim()) {
       setFirmwareUploadModal((prev) => ({ ...prev, error: 'Firmware name is required.' }));
       return;
     }
 
-    const requiredFiles = ['bootloader.bin', 'partitions.bin', 'firmware.bin'];
-    for (const fileType of requiredFiles) {
+    for (const fileType of firmwareFiles) {
       if (!firmwareUploadModal.files[fileType]) {
         setFirmwareUploadModal((prev) => ({ ...prev, error: `Please select ${fileType}` }));
         return;
@@ -816,16 +866,16 @@ const RecorderDevices = ({ enabled }) => {
     try {
       const formData = new FormData();
       formData.append('name', firmwareUploadModal.name);
-      requiredFiles.forEach((fileType) => {
+      formData.append('version', firmwareUploadModal.version.trim());
+      formData.append('device_type', firmwareUploadModal.deviceType.trim());
+      firmwareFiles.forEach((fileType) => {
         formData.append(fileType, firmwareUploadModal.files[fileType]);
       });
 
-      await api.post(`/recorders/firmware`, formData, {
-        headers: { 'Content-Type': 'multipart/form-data' }
-      });
+      await api.post('/recorders/firmware', formData);
 
       setNotification({ type: 'success', text: 'Firmware uploaded successfully.' });
-      setFirmwareUploadModal({ open: false, name: '', files: {}, uploading: false, error: null });
+      setFirmwareUploadModal(emptyFirmwareUpload);
       await fetchFirmwares();
     } catch (err) {
       const message = err.response?.data?.message || 'Failed to upload firmware.';
@@ -870,12 +920,13 @@ const RecorderDevices = ({ enabled }) => {
 
   const handleEditFirmware = (firmware) => {
     setFirmwareEditModal({
+      ...emptyFirmwareEdit,
       open: true,
       firmware,
       name: firmware.name || '',
-      description: firmware.description || '',
-      saving: false,
-      error: null
+      version: firmware.version || '',
+      deviceType: firmware.device_type || '',
+      description: firmware.description || ''
     });
   };
 
@@ -890,10 +941,12 @@ const RecorderDevices = ({ enabled }) => {
     try {
       await api.put(`/recorders/firmware/${firmwareEditModal.firmware.id}`, {
         name: firmwareEditModal.name.trim(),
+        version: firmwareEditModal.version.trim(),
+        device_type: firmwareEditModal.deviceType.trim(),
         description: firmwareEditModal.description.trim()
       });
       setNotification({ type: 'success', text: 'Firmware updated successfully.' });
-      setFirmwareEditModal({ open: false, firmware: null, name: '', description: '', saving: false, error: null });
+      setFirmwareEditModal(emptyFirmwareEdit);
       await fetchFirmwares();
     } catch (err) {
       const message = err.response?.data?.message || 'Failed to update firmware.';
@@ -952,9 +1005,21 @@ const RecorderDevices = ({ enabled }) => {
     }
   }, []);
 
+  const flashDeviceConfig = serialData[flashModal.port]?.config;
+  const reportedFirmware = deviceStatus[flashModal.port]?.firmware
+    || flashDeviceConfig?.other?.data?.fw || flashDeviceConfig?.data?.fw;
+  const flashDeviceType = typeof reportedFirmware === 'string'
+    ? reportedFirmware.trim().match(/^([a-z][a-z0-9_-]*)-v\d/i)?.[1].toLowerCase()
+    : undefined;
+  const matchingFlashFirmwares = flashDeviceType
+    ? firmwares.filter((fw) => fw.device_type?.trim().toLowerCase() === flashDeviceType
+      && firmwareFiles.every((file) => fw.files?.[file]))
+    : [];
+  const selectedFlashFirmware = matchingFlashFirmwares.find((fw) => fw.id === flashModal.firmwareId);
+
   const handleFlashFirmware = async () => {
-    if (!flashModal.port || !flashModal.firmwareId) {
-      setFlashModal((prev) => ({ ...prev, error: 'Port and firmware are required.' }));
+    if (!flashModal.port || !selectedFlashFirmware) {
+      setFlashModal((prev) => ({ ...prev, error: 'Select firmware matching this device.' }));
       return;
     }
 
@@ -965,7 +1030,7 @@ const RecorderDevices = ({ enabled }) => {
     try {
       const response = await api.post(`/recorders/flash`, {
         port: flashModal.port,
-        firmware_id: flashModal.firmwareId
+        firmware_id: selectedFlashFirmware.id
       });
 
       // Start polling for progress
@@ -2546,14 +2611,30 @@ const RecorderDevices = ({ enabled }) => {
               </p>
             </div>
           </div>
-          <button
-            onClick={() => setFirmwareUploadModal({ open: true, name: '', files: {}, uploading: false, error: null })}
-            className={`${buttonStyles.button} ${buttonStyles.primary} ${buttonStyles.medium}`}
-          >
-            <Upload className="iconSmall" />
-            Upload Firmware
-          </button>
+          <div className="rowWrap">
+            <button
+              onClick={handleCheckFirmware}
+              disabled={checkingFirmware}
+              className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.medium}`}
+            >
+              <RefreshCw className="iconSmall" />
+              {checkingFirmware ? 'Checking GitHub…' : 'Check for Firmware'}
+            </button>
+            <button
+              onClick={() => setFirmwareUploadModal({ ...emptyFirmwareUpload, open: true })}
+              className={`${buttonStyles.button} ${buttonStyles.primary} ${buttonStyles.medium}`}
+            >
+              <Upload className="iconSmall" />
+              Upload Firmware
+            </button>
+          </div>
         </div>
+
+        {firmwareCheckResult && (
+          <div role="status" className={`${noticeStyles.notice} ${noticeStyles[firmwareCheckResult.type]}`}>
+            {firmwareCheckResult.text}
+          </div>
+        )}
 
         {firmwares.length === 0 ? (
           <div className={cardStyles.card}>
@@ -2567,6 +2648,8 @@ const RecorderDevices = ({ enabled }) => {
                   <th className={tableStyles.header}>
                     Name
                   </th>
+                  <th className={tableStyles.header}>Version</th>
+                  <th className={tableStyles.header}>Device Type</th>
                   <th className={tableStyles.header}>
                     Description
                   </th>
@@ -2588,6 +2671,8 @@ const RecorderDevices = ({ enabled }) => {
                       <div >{firmware.name}</div>
                       <div >{firmware.id}</div>
                     </td>
+                    <td className={tableStyles.cellMuted}>{firmware.version || '—'}</td>
+                    <td className={tableStyles.cellMuted}>{firmware.device_type || '—'}</td>
                     <td className={tableStyles.cellMuted}>
                       <div >
                         {firmware.description || <span className="mutedText smallText">No description</span>}
@@ -2639,13 +2724,13 @@ const RecorderDevices = ({ enabled }) => {
         <dialog
           ref={firmwareUploadDialogRef}
           className={modalStyles.dialog}
-          onCancel={(event) => { event.preventDefault(); if (!firmwareUploadModal.uploading) setFirmwareUploadModal({ open: false, name: '', files: {}, uploading: false, error: null }); }}
+          onCancel={(event) => { event.preventDefault(); if (!firmwareUploadModal.uploading) setFirmwareUploadModal(emptyFirmwareUpload); }}
         >
           <div className={modalStyles.body}>
             <div className="rowBetween">
               <h3 className={cardStyles.title}>Upload Firmware</h3>
               <button
-                onClick={() => setFirmwareUploadModal({ open: false, name: '', files: {}, uploading: false, error: null })}
+                onClick={() => setFirmwareUploadModal(emptyFirmwareUpload)}
                 className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.medium}`}
               >
                 Close
@@ -2662,7 +2747,23 @@ const RecorderDevices = ({ enabled }) => {
                   className={formStyles.input}
                 />
               </div>
-              {['bootloader.bin', 'partitions.bin', 'firmware.bin'].map((fileType) => (
+              <div>
+                <label htmlFor="firmware-upload-version" className={formStyles.label}>Version Number</label>
+                <input
+                  id="firmware-upload-version"
+                  type="text"
+                  value={firmwareUploadModal.version}
+                  onChange={(e) => setFirmwareUploadModal((prev) => ({ ...prev, version: e.target.value }))}
+                  placeholder="e.g., 1.2.0"
+                  className={formStyles.input}
+                />
+              </div>
+              <FirmwareDeviceType
+                name="firmware-upload-device-type"
+                value={firmwareUploadModal.deviceType}
+                onChange={(deviceType) => setFirmwareUploadModal((prev) => ({ ...prev, deviceType }))}
+              />
+              {firmwareFiles.map((fileType) => (
                 <div key={fileType}>
                   <label className={formStyles.label}>{fileType}</label>
                   <input
@@ -2680,7 +2781,7 @@ const RecorderDevices = ({ enabled }) => {
               )}
               <div className="rowWrap">
                 <button
-                  onClick={() => setFirmwareUploadModal({ open: false, name: '', files: {}, uploading: false, error: null })}
+                  onClick={() => setFirmwareUploadModal(emptyFirmwareUpload)}
                   className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.medium}`}
                 >
                   Cancel
@@ -2728,17 +2829,22 @@ const RecorderDevices = ({ enabled }) => {
                 />
               </div>
               <div>
-                <label className={formStyles.label}>Firmware</label>
+                <label htmlFor="flash-firmware" className={formStyles.label}>Firmware</label>
                 <select
-                  value={flashModal.firmwareId}
+                  id="flash-firmware"
+                  value={selectedFlashFirmware?.id || ''}
                   onChange={(e) => setFlashModal((prev) => ({ ...prev, firmwareId: e.target.value }))}
-                  disabled={flashModal.flashing}
+                  disabled={flashModal.flashing || matchingFlashFirmwares.length === 0}
                   className={formStyles.select}
                 >
-                  <option value="">Select firmware...</option>
-                  {firmwares.map((fw) => (
+                  <option value="">
+                    {matchingFlashFirmwares.length > 0 ? 'Select firmware...' : (
+                      flashDeviceType ? `No flashable firmware for ${flashDeviceType.toUpperCase()}` : 'Device type unavailable'
+                    )}
+                  </option>
+                  {matchingFlashFirmwares.map((fw) => (
                     <option key={fw.id} value={fw.id}>
-                      {fw.name}
+                      {[fw.name, fw.version, fw.device_type].filter(Boolean).join(' · ')}
                     </option>
                   ))}
                 </select>
@@ -2785,7 +2891,7 @@ const RecorderDevices = ({ enabled }) => {
                 {flashProgress.status !== 'running' && (
                   <button
                     onClick={handleFlashFirmware}
-                    disabled={flashModal.flashing || !flashModal.firmwareId}
+                    disabled={flashModal.flashing || !selectedFlashFirmware}
                     className={`${buttonStyles.button} ${buttonStyles.primary} ${buttonStyles.medium}`}
                   >
                     <Zap className="iconSmall" />
@@ -2803,13 +2909,13 @@ const RecorderDevices = ({ enabled }) => {
         <dialog
           ref={firmwareEditDialogRef}
           className={modalStyles.dialog}
-          onCancel={(event) => { event.preventDefault(); if (!firmwareEditModal.saving) setFirmwareEditModal({ open: false, firmware: null, name: '', description: '', saving: false, error: null }); }}
+          onCancel={(event) => { event.preventDefault(); if (!firmwareEditModal.saving) setFirmwareEditModal(emptyFirmwareEdit); }}
         >
           <div className={modalStyles.body}>
             <div className="rowBetween">
               <h3 className={cardStyles.title}>Edit Firmware</h3>
               <button
-                onClick={() => setFirmwareEditModal({ open: false, firmware: null, name: '', description: '', saving: false, error: null })}
+                onClick={() => setFirmwareEditModal(emptyFirmwareEdit)}
                 className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.medium}`}
               >
                 Close
@@ -2827,6 +2933,22 @@ const RecorderDevices = ({ enabled }) => {
                 />
               </div>
               <div>
+                <label htmlFor="firmware-edit-version" className={formStyles.label}>Version Number</label>
+                <input
+                  id="firmware-edit-version"
+                  type="text"
+                  value={firmwareEditModal.version}
+                  onChange={(e) => setFirmwareEditModal((prev) => ({ ...prev, version: e.target.value }))}
+                  placeholder="e.g., 1.2.0"
+                  className={formStyles.input}
+                />
+              </div>
+              <FirmwareDeviceType
+                name="firmware-edit-device-type"
+                value={firmwareEditModal.deviceType}
+                onChange={(deviceType) => setFirmwareEditModal((prev) => ({ ...prev, deviceType }))}
+              />
+              <div>
                 <label className={formStyles.label}>Description</label>
                 <textarea
                   value={firmwareEditModal.description}
@@ -2843,7 +2965,7 @@ const RecorderDevices = ({ enabled }) => {
               )}
               <div className="rowWrap">
                 <button
-                  onClick={() => setFirmwareEditModal({ open: false, firmware: null, name: '', description: '', saving: false, error: null })}
+                  onClick={() => setFirmwareEditModal(emptyFirmwareEdit)}
                   className={`${buttonStyles.button} ${buttonStyles.secondary} ${buttonStyles.medium}`}
                 >
                   Cancel
