@@ -164,37 +164,6 @@ with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
 MANIFEST_PY
 }
 
-download_firmware() {
-    local device asset folder timestamp version echo_version tango_version
-    mkdir -p "$WORK_DIR/firmware"
-    timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-    for device in echo tango; do
-        folder="$WORK_DIR/firmware/latest_$device"
-        mkdir -p "$folder"
-        for asset in bootloader.bin firmware.bin partitions.bin; do
-            download_github "${GITHUB_WEB_URL%/}/${GITHUB_OWNER}/${GITHUB_FIRMWARE_REPO}/releases/download/latest-$device/$asset" "$folder/$asset"
-        done
-        version=$(LC_ALL=C grep -aoE "${device^^}-v[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?" "$folder/firmware.bin" | sort -u) || fail "Cannot read $device firmware version."
-        [[ "$version" != *$'\n'* ]] || fail "Multiple versions found in $device firmware."
-        printf -v "${device}_version" '%s' "${version#${device^^}-v}"
-    done
-    cat > "$WORK_DIR/firmware/firmware.json" <<EOF
-{
-  "latest_echo": {"type": "echo", "version": "$echo_version", "name": "Latest Echo", "description": "", "folder": "latest_echo", "created_at": "$timestamp"},
-  "latest_tango": {"type": "tango", "version": "$tango_version", "name": "Latest Tango", "description": "", "folder": "latest_tango", "created_at": "$timestamp"}
-}
-EOF
-}
-
-install_firmware() {
-    mkdir -p "$BOONDOCK_DATA_ROOT/firmware"
-    local item
-    for item in latest_echo latest_tango firmware.json; do
-        rm -rf -- "$BOONDOCK_DATA_ROOT/firmware/$item"
-        mv "$WORK_DIR/firmware/$item" "$BOONDOCK_DATA_ROOT/firmware/$item"
-    done
-}
-
 collect_setup() {
     prompt_if_unset ADMIN_EMAIL 'Administrator email'
     [[ "$ADMIN_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || fail 'Invalid administrator email.'
@@ -255,6 +224,8 @@ SETUP_PY
         fi
         # The API CLI records its own metadata after setup/migrations succeed.
         runuser -u "$INSTALL_USER" -- env "BOONDOCK_DATA_ROOT=$BOONDOCK_DATA_ROOT" \
+            "GITHUB_WEB_URL=$GITHUB_WEB_URL" "GITHUB_OWNER=$GITHUB_OWNER" \
+            "GITHUB_FIRMWARE_REPO=$GITHUB_FIRMWARE_REPO" \
             "$INSTALL_ROOT/venv/bin/python" "$API_DIR/manage.py" "${args[@]}"
         if [ -n "${SETUP_FILE:-}" ]; then rm -f -- "$SETUP_FILE"; fi
         unset ADMIN_PASSWORD WIFI_PASSWORD
@@ -314,13 +285,12 @@ main() {
     # setup.json is private but must be reachable by the API service account.
     chown "$INSTALL_USER" "$WORK_DIR"
     trap 'rm -rf -- "$WORK_DIR"' EXIT
-    # Finish all downloads before stopping the API or changing installed data.
+    # Download component packages before stopping the API or changing installed data.
     if _is_truthy "$INSTALL_DASHBOARD"; then
         install_component_release dashboard "$DASHBOARD_REF" "$WORK_DIR/dashboard" "$GITHUB_DASHBOARD_REPO"
     fi
     if _is_truthy "$INSTALL_API"; then
         install_component_release api "$API_REF" "$WORK_DIR/api" "$GITHUB_API_REPO"
-        download_firmware
     fi
     API_WAS_RUNNING=no
     if systemctl is-active --quiet "${SERVICE_FILE##*/}"; then API_WAS_RUNNING=yes; fi
@@ -343,7 +313,6 @@ main() {
     fi
     if _is_truthy "$INSTALL_API"; then
         mkdir -p "$BOONDOCK_DATA_ROOT"/{db/reports,db/recorder_configs,device_settings,logs,recordings,uploads}
-        install_firmware
     fi
     # Preserve file modes; do not make databases, credentials, and every asset executable.
     chown "$INSTALL_USER:$INSTALL_GROUP" "$INSTALL_ROOT" "$BOONDOCK_DATA_ROOT"

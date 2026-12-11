@@ -12,10 +12,43 @@ import cardStyles from '../ui/Card.module.css';
 import formStyles from '../ui/Form.module.css';
 import noticeStyles from '../ui/Notice.module.css';
 import styles from '../ui/TerminalLogs.module.css';
-import { formatLocalDateTime } from '../../utils/dateTime';
+import { formatLocalDateTime, parseUtcTimestamp } from '../../utils/dateTime';
 
 /** Log sub-tabs (must match `logTypes` keys below). Synced to `?tab=Logs&logsTab=` when embedded in Settings. */
 const LOG_TAB_IDS = ['error', 'warning', 'transcription', 'database', 'event', 'device'];
+const RECORDER_EVENT_LIMIT = 500;
+const logTime = ({ timestamp }) => parseUtcTimestamp(timestamp?.replace(' ', 'T')).getTime();
+
+const fetchRecorderEvents = async (date, signal) => {
+  const { data } = await api.get('/channels', { signal });
+  const channels = data?.channels ?? data;
+  const macs = new Set(channels.map(({ mac }) => mac?.replace(/[:-]/g, '').toUpperCase())
+    .filter((mac) => /^[0-9A-F]{12}$/.test(mac)));
+  const results = await Promise.allSettled(Array.from(macs, async (mac) => {
+    const { data: { events } } = await api.get(`/v1/devices/${encodeURIComponent(mac)}/events`, {
+      params: { limit: RECORDER_EVENT_LIMIT }, signal,
+    });
+    const matching = events.filter(({ created_at }) => created_at?.slice(0, 10) === date);
+    return {
+      logs: matching.map(({ id, created_at, event_type, payload }) => ({
+        id: `recorder-${id}`,
+        timestamp: created_at,
+        logger: `recorder/${mac}`,
+        message: payload && Object.keys(payload).length
+          ? `${event_type} ${JSON.stringify(payload)}`
+          : event_type,
+      })),
+      limited: events.length === RECORDER_EVENT_LIMIT
+        && events[events.length - 1].created_at?.slice(0, 10) >= date,
+    };
+  }));
+  const loaded = results.filter(({ status }) => status === 'fulfilled').map(({ value }) => value);
+  return {
+    logs: loaded.flatMap(({ logs }) => logs),
+    failed: loaded.length < results.length,
+    limited: loaded.some(({ limited }) => limited),
+  };
+};
 
 const LogEntry = ({ log, logTypes }) => {
   const logType = logTypes[log.level] || logTypes.error;
@@ -73,6 +106,7 @@ const F1TerminalLogs = ({
   const [selectedDevicePort, setSelectedDevicePort] = useState(null);
   const [searchInput, setSearchInput] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [recorderEvents, setRecorderEvents] = useState(null);
 
   useEffect(() => {
     if (!syncLogsTabToUrl) return;
@@ -268,6 +302,28 @@ const F1TerminalLogs = ({
     };
   }, [autoRefresh, currentDate]);
 
+  useEffect(() => {
+    if (selectedType !== 'event') return;
+    const controller = new AbortController();
+    setRecorderEvents(null);
+
+    const refresh = async () => {
+      try {
+        const events = await fetchRecorderEvents(currentDate, controller.signal);
+        if (!controller.signal.aborted) setRecorderEvents({ ...events, date: currentDate });
+      } catch {
+        if (!controller.signal.aborted) setRecorderEvents({ logs: [], failed: true, date: currentDate });
+      }
+    };
+
+    refresh();
+    const interval = autoRefresh ? setInterval(refresh, 30000) : null;
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [selectedType, currentDate, autoRefresh]);
+
   // Keep selected device port in sync with available ports (unfiltered set)
   useEffect(() => {
     const ports = Object.keys(deviceLogs || {});
@@ -287,6 +343,14 @@ const F1TerminalLogs = ({
   }
 
   const activeSearch = searchTerm.toLowerCase();
+  const currentRecorderEvents = recorderEvents?.date === currentDate ? recorderEvents : null;
+  const applicationEvents = logs.event || [];
+  const recorderRows = currentRecorderEvents?.logs || [];
+  const recorderIds = new Set(recorderRows.map(({ id }) => id));
+  const eventLogs = recorderRows.length
+    ? [...applicationEvents.filter(({ id }) => !recorderIds.has(id)), ...recorderRows]
+      .sort((a, b) => logTime(b) - logTime(a))
+    : applicationEvents;
 
   const getTabCount = (type) => {
     if (type === 'device') {
@@ -295,12 +359,12 @@ const F1TerminalLogs = ({
         0
       );
     }
-    const arr = logs[type];
+    const arr = type === 'event' ? eventLogs : logs[type];
     return Array.isArray(arr) ? arr.length : 0;
   };
 
   const getFilteredStandardLogs = () => {
-    const base = Array.isArray(logs[selectedType]) ? logs[selectedType] : [];
+    const base = selectedType === 'event' ? eventLogs : (logs[selectedType] || []);
     if (!activeSearch) return base;
     return base.filter((log) => {
       const msg = (log.message || '').toLowerCase();
@@ -462,6 +526,12 @@ const F1TerminalLogs = ({
         {/* Logs Display */}
         {selectedType !== 'device' && (
           <div className={styles.logList}>
+            {selectedType === 'event' && currentRecorderEvents?.failed && (
+              <p role="status">Some recorder events could not be loaded.</p>
+            )}
+            {selectedType === 'event' && currentRecorderEvents?.limited && (
+              <p role="status">Older events may be missing. The API returns the latest {RECORDER_EVENT_LIMIT} events per recorder.</p>
+            )}
             {getFilteredStandardLogs().length > 0 ? (
               getFilteredStandardLogs().map((log, index) => (
                 <LogEntry 
@@ -473,6 +543,8 @@ const F1TerminalLogs = ({
                   logTypes={logTypes}
                 />
               ))
+            ) : selectedType === 'event' && !currentRecorderEvents ? (
+              <p role="status">Loading recorder events…</p>
             ) : (
               <div className={styles.empty}>
                 <div>NO_DATA</div>
