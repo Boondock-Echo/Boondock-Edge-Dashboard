@@ -13,7 +13,7 @@ const emptyFirmwareUpload = { open: false, name: '', version: '', deviceType: ''
 const emptyFirmwareEdit = { open: false, firmware: null, name: '', version: '', deviceType: '', description: '', saving: false, error: null };
 const firmwareFiles = ['bootloader.bin', 'partitions.bin', 'firmware.bin'];
 
-function FirmwareDeviceType({ name, value, onChange }) {
+function FirmwareDeviceType({ name, value, onChange, disabled }) {
   const selected = value.trim().toLowerCase();
   const labelId = `${name}-label`;
 
@@ -25,7 +25,7 @@ function FirmwareDeviceType({ name, value, onChange }) {
           const type = label.toLowerCase();
           return (
             <label key={type} className={formStyles.checkbox}>
-              <input type="radio" name={name} value={type} checked={selected === type} onChange={() => onChange(type)} />
+              <input type="radio" name={name} value={type} checked={selected === type} onChange={() => onChange(type)} disabled={disabled} />
               {label}
             </label>
           );
@@ -58,6 +58,11 @@ function getSystemHealthBlock(serialPort) {
   return serialPort?.health?.system?.data || null;
 }
 
+function getReportedFirmware(serialPort, status) {
+  const config = serialPort?.config;
+  return config?.data?.fw || config?.general?.data?.fw || config?.other?.data?.fw || status?.firmware;
+}
+
 const RecorderDevices = ({ enabled }) => {
   const [devices, setDevices] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -84,7 +89,6 @@ const RecorderDevices = ({ enabled }) => {
   const [resetting, setResetting] = useState(false);
   const [deviceStatus, setDeviceStatus] = useState({}); // Store parsed device status per port
   const [channels, setChannels] = useState([]); // Store channels for MAC address matching
-  const [lastUpdateTime, setLastUpdateTime] = useState({}); // Track last update time per port
   const [expandedDevices, setExpandedDevices] = useState({}); // Track which devices have expanded details
   const [dynamicRangeHistory, setDynamicRangeHistory] = useState({}); // Track last 5 dynamic range readings per port
   const [rebootCounts, setRebootCounts] = useState({}); // Track reboot counts per port
@@ -276,7 +280,6 @@ const RecorderDevices = ({ enabled }) => {
             errorLogs: data.error_logs || []
           }
         }));
-        setLastUpdateTime(prev => ({ ...prev, [port]: Date.now() }));
       }
       // Silently ignore 404 and other errors (device data may not be available yet)
     } catch (err) {
@@ -472,7 +475,6 @@ const RecorderDevices = ({ enabled }) => {
       });
       
       // Update device status, keeping existing status if no new data
-      const currentTime = Date.now();
       setDeviceStatus(prev => {
         const updated = { ...prev };
         Object.keys(statusByPort).forEach(port => {
@@ -498,14 +500,6 @@ const RecorderDevices = ({ enabled }) => {
         return updated;
       });
       
-      // Update last update time for ports that received new data
-      setLastUpdateTime(prev => {
-        const updated = { ...prev };
-        Object.keys(statusByPort).forEach(port => {
-          updated[port] = currentTime;
-        });
-        return updated;
-      });
     } catch (err) {
       // Silently fail - monitoring might not be active
       console.debug('Failed to fetch monitor messages:', err);
@@ -1005,12 +999,11 @@ const RecorderDevices = ({ enabled }) => {
     }
   }, []);
 
-  const flashDeviceConfig = serialData[flashModal.port]?.config;
-  const reportedFirmware = deviceStatus[flashModal.port]?.firmware
-    || flashDeviceConfig?.other?.data?.fw || flashDeviceConfig?.data?.fw;
-  const flashDeviceType = typeof reportedFirmware === 'string'
-    ? reportedFirmware.trim().match(/^([a-z][a-z0-9_-]*)-v\d/i)?.[1].toLowerCase()
+  const reportedFirmware = getReportedFirmware(serialData[flashModal.port], deviceStatus[flashModal.port]);
+  const detectedFlashDeviceType = typeof reportedFirmware === 'string'
+    ? reportedFirmware.trim().match(/^(echo|tango)-v?\d/i)?.[1].toLowerCase()
     : undefined;
+  const flashDeviceType = flashModal.deviceType || detectedFlashDeviceType || '';
   const matchingFlashFirmwares = flashDeviceType
     ? firmwares.filter((fw) => fw.device_type?.trim().toLowerCase() === flashDeviceType
       && firmwareFiles.every((file) => fw.files?.[file]))
@@ -1019,7 +1012,7 @@ const RecorderDevices = ({ enabled }) => {
 
   const handleFlashFirmware = async () => {
     if (!flashModal.port || !selectedFlashFirmware) {
-      setFlashModal((prev) => ({ ...prev, error: 'Select firmware matching this device.' }));
+      setFlashModal((prev) => ({ ...prev, error: 'Select firmware to flash.' }));
       return;
     }
 
@@ -1361,6 +1354,10 @@ const RecorderDevices = ({ enabled }) => {
               const description = device.description || port.description || '';
 
               const status = deviceStatus[device.port] || {};
+              const telemetry = serialData[device.port];
+              const short = telemetry?.short?.data;
+              const system = getSystemHealthBlock(telemetry);
+              const reportedFirmware = getReportedFirmware(telemetry, status);
               const isRecording = status.record === true;
               const isUploading = status.upload === true;
               const audioData = status.audio || {};
@@ -1369,10 +1366,11 @@ const RecorderDevices = ({ enabled }) => {
               const currentDb = audioData.currentDb || -80;
               
               // Find channel by MAC address
-              const macAddress = status.mac || status.config?.mac;
-              const ipAddress = status.ip;
-              const wifiStatus = status.wifi;
-              const rssi = status.rssi;
+              const macAddress = short?.mc || telemetry?.config?.data?.mc || system?.mc || status.mac || status.config?.mac;
+              const ipAddress = short?.ip ?? system?.ip ?? status.ip;
+              const wifiStatus = short?.wi ?? system?.wi ?? status.wifi;
+              const rssi = short?.ri ?? system?.ri ?? status.rssi;
+              const uptime = short?.ut ?? system?.ut ?? status.uptime;
               
               // Function to get RSSI rating
               const getRssiRating = (rssiValue) => {
@@ -1408,7 +1406,8 @@ const RecorderDevices = ({ enabled }) => {
               ) : null;
               
               // Calculate time since last update
-              const lastUpdate = lastUpdateTime[device.port];
+              const lastUpdate = Math.max(0, ...[telemetry?.short, telemetry?.health, telemetry?.config]
+                .map((entry) => Date.parse(entry?.timestamp) || 0));
               const getTimeAgo = (timestamp) => {
                 if (!timestamp) return 'Never';
                 const seconds = Math.floor((Date.now() - timestamp) / 1000);
@@ -1450,8 +1449,8 @@ const RecorderDevices = ({ enabled }) => {
                   </div>
                   
                   {/* Uptime - Center */}
-                  {status.uptime !== undefined && (() => {
-                    const totalSeconds = status.uptime;
+                  {uptime !== undefined && (() => {
+                    const totalSeconds = uptime;
                     const hours = Math.floor(totalSeconds / 3600);
                     const minutes = Math.floor((totalSeconds % 3600) / 60);
                     const seconds = totalSeconds % 60;
@@ -1587,14 +1586,14 @@ const RecorderDevices = ({ enabled }) => {
                 })()}
 
                 {/* Device Identity - Compact */}
-                {(status.firmware || macAddress || ipAddress || wifiStatus !== undefined || matchedChannel || lastUpdate || rebootCounts[device.port] !== undefined) && (
+                {(reportedFirmware || macAddress || ipAddress || wifiStatus !== undefined || matchedChannel || lastUpdate || rebootCounts[device.port] !== undefined) && (
                   <div className={cardStyles.card}>
                     <div className="gridTwo">
-                      {status.firmware && (
+                      {reportedFirmware && (
                         <div className="row">
                           <span>🔧</span>
                           <span>Firmware:</span>
-                          <span className="pill pillAccent">{status.firmware}</span>
+                          <span className="pill pillAccent">{reportedFirmware}</span>
                         </div>
                       )}
                       {macAddress && (
@@ -1615,7 +1614,7 @@ const RecorderDevices = ({ enabled }) => {
                         <div className="row">
                           <span>📶</span>
                           <span>WiFi:</span>
-                          {wifiStatus ? (
+                          {wifiStatus === true || wifiStatus === 'true' ? (
                             <span className="pill pillSuccess">
                               {rssiRating || 'Connected'}
                             </span>
@@ -1643,7 +1642,7 @@ const RecorderDevices = ({ enabled }) => {
                       {lastUpdate && (
                         <div className="row">
                           <span>🕐</span>
-                          <span>Refreshed:</span>
+                          <span>Last telemetry:</span>
                           <span className="mutedText smallText">{getTimeAgo(lastUpdate)}</span>
                         </div>
                       )}
@@ -2828,6 +2827,12 @@ const RecorderDevices = ({ enabled }) => {
                   className={formStyles.input}
                 />
               </div>
+              <FirmwareDeviceType
+                name="flash-device-type"
+                value={flashDeviceType}
+                onChange={(deviceType) => setFlashModal((prev) => ({ ...prev, deviceType, firmwareId: '', error: null }))}
+                disabled={flashModal.flashing}
+              />
               <div>
                 <label htmlFor="flash-firmware" className={formStyles.label}>Firmware</label>
                 <select
@@ -2839,7 +2844,7 @@ const RecorderDevices = ({ enabled }) => {
                 >
                   <option value="">
                     {matchingFlashFirmwares.length > 0 ? 'Select firmware...' : (
-                      flashDeviceType ? `No flashable firmware for ${flashDeviceType.toUpperCase()}` : 'Device type unavailable'
+                      flashDeviceType ? `No flashable firmware for ${flashDeviceType.toUpperCase()}` : 'Select a device type first'
                     )}
                   </option>
                   {matchingFlashFirmwares.map((fw) => (
